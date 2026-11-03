@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import re
 import shutil
@@ -11,6 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -31,11 +35,11 @@ except ImportError as exc:
 from bot_core import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS,
     DedupStore, classify_media_paths, extract_media_urls, file_size_bytes,
-    format_post_metadata, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
+    format_post_metadata, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
     normalize_cookie_browsers, normalize_display_settings, resolve_display_settings, should_ignore_bot_message,
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, normalize_channel_bool_overrides,
-    resolve_channel_bool_setting,
+    resolve_channel_bool_setting, write_config_json,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -553,6 +557,229 @@ def _download_pixiv_with_gallery_dl(
     return selected, metadata, media_type
 
 
+
+_MISSKEY_MEDIA_HOSTS = (
+    "misskey.io",
+    "misskeyusercontent.jp",
+    "misskeyusercontent.com",
+    "s3.arkjp.net",  # legacy Misskey.io media storage
+)
+
+
+def _is_allowed_misskey_media_url(value: str) -> bool:
+    """Allow only HTTPS media hosts used by Misskey.io, not arbitrary URLs."""
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme.lower() != "https" or not host:
+            return False
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return False
+        return any(host == allowed or host.endswith("." + allowed) for allowed in _MISSKEY_MEDIA_HOSTS)
+    except ValueError:
+        return False
+
+
+class _MisskeySafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent a Misskey media URL from redirecting to an unrelated host."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_misskey_media_url(newurl):
+            raise RuntimeError("Misskeyメディアの転送先が許可されていないホストです。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _misskey_media_extension(file_info: dict[str, Any], media_url: str) -> str | None:
+    """Resolve an allowed extension from the Misskey file record."""
+    candidates: list[str] = []
+    for raw in (file_info.get("name"), urllib.parse.urlsplit(media_url).path):
+        if isinstance(raw, str) and raw:
+            suffix = Path(urllib.parse.unquote(raw)).suffix.lower()
+            if suffix:
+                candidates.append(suffix)
+    mime = str(file_info.get("type") or "").split(";", 1)[0].strip().lower()
+    if mime:
+        guessed = mimetypes.guess_extension(mime, strict=False)
+        if guessed:
+            candidates.append(guessed.lower())
+    aliases = {".jpe": ".jpg", ".jpeg": ".jpg", ".oga": ".ogg", ".mpeg": ".mpg"}
+    allowed = VIDEO_EXTENSIONS | IMAGE_EXTENSIONS | AUDIO_EXTENSIONS
+    for suffix in candidates:
+        suffix = aliases.get(suffix, suffix)
+        if suffix in allowed:
+            return suffix
+    return None
+
+
+def _misskey_api_note(note_id: str) -> dict[str, Any]:
+    """Fetch a public note through Misskey.io's unauthenticated notes/show API."""
+    payload = json.dumps({"noteId": note_id}, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(
+        "https://misskey.io/api/notes/show",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "DiscordMediaBot/1.0 (public Misskey.io note fetch)",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            raw = response.read(5 * 1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code in {400, 401, 403, 404}:
+            raise RuntimeError(
+                "Misskey.io APIから投稿を取得できませんでした。投稿が削除済み・非公開・アクセス制限中でないか確認してください。"
+            ) from exc
+        raise RuntimeError(f"Misskey.io APIへの接続に失敗しました (HTTP {exc.code})") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError("Misskey.io APIに接続できませんでした。ネットワークとMisskey.ioの稼働状況を確認してください。") from exc
+    if len(raw) > 5 * 1024 * 1024:
+        raise RuntimeError("Misskey.io APIの投稿データが大きすぎます。")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Misskey.io APIから正しいJSONデータを取得できませんでした。") from exc
+    if not isinstance(data, dict) or str(data.get("id") or "") != note_id:
+        raise RuntimeError("Misskey.io APIの応答に対象投稿が含まれていません。投稿URLを確認してください。")
+    return data
+
+
+def _download_misskey_with_api(
+    url: str,
+    output_dir: Path,
+    config: dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[list[Path], dict[str, Any], str]:
+    """Download public media attachments from one Misskey.io note.
+
+    No Misskey account token is used. Private/follower-only notes are therefore
+    not bypassed. Media redirects are restricted to Misskey.io's media domains.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 2 or parts[0] != "notes":
+        raise ValueError("Misskey.ioの投稿URLが不正です。")
+    note_id = parts[1]
+    note = _misskey_api_note(note_id)
+
+    media_note = note
+    files = note.get("files")
+    if not isinstance(files, list) or not files:
+        # A Renote may expose the media attachments on the quoted/original note.
+        renote = note.get("renote")
+        if isinstance(renote, dict) and isinstance(renote.get("files"), list) and renote.get("files"):
+            media_note = renote
+            files = renote.get("files")
+    if not isinstance(files, list) or not files:
+        raise FileNotFoundError("このMisskey.io投稿にはダウンロードできる画像・動画・音声が添付されていません。")
+
+    output_dir = output_dir / "misskey_media"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    max_total_bytes = mb_to_bytes(config["max_download_size_mb"])
+    downloaded: list[Path] = []
+    total_bytes = 0
+    opener = urllib.request.build_opener(_MisskeySafeRedirectHandler())
+
+    for index, file_info in enumerate(files, start=1):
+        if not isinstance(file_info, dict):
+            continue
+        media_url = file_info.get("url")
+        if not isinstance(media_url, str) or not _is_allowed_misskey_media_url(media_url):
+            logger.warning("Misskeyの添付ファイルを許可できるURLではないためスキップします (note_id=%s, file_index=%s)", note_id, index)
+            continue
+        suffix = _misskey_media_extension(file_info, media_url)
+        if suffix is None:
+            logger.warning("Misskeyの添付ファイル形式に対応する拡張子がありません (note_id=%s, file_index=%s)", note_id, index)
+            continue
+        expected_size = file_info.get("size")
+        try:
+            expected_size = int(expected_size) if expected_size is not None else None
+        except (TypeError, ValueError):
+            expected_size = None
+        if expected_size is not None and expected_size > max_total_bytes:
+            raise RuntimeError(
+                f"Misskeyの添付ファイルがBotの取得上限（{config['max_download_size_mb']}MB）を超えています。"
+            )
+        if expected_size is not None and expected_size + total_bytes > max_total_bytes:
+            raise RuntimeError(
+                f"Misskey投稿の添付ファイル合計がBotの取得上限（{config['max_download_size_mb']}MB）を超えています。"
+            )
+
+        target = output_dir / f"misskey_{note_id}_{index:02d}{suffix}"
+        request = urllib.request.Request(
+            media_url,
+            headers={"User-Agent": "DiscordMediaBot/1.0", "Accept": "*/*"},
+        )
+        written = 0
+        try:
+            with opener.open(request, timeout=90) as response, target.open("wb") as output:
+                content_length = response.headers.get("Content-Length")
+                if content_length:
+                    try:
+                        declared = int(content_length)
+                    except ValueError:
+                        declared = None
+                    if declared is not None and declared + total_bytes > max_total_bytes:
+                        raise RuntimeError(
+                            f"Misskey投稿の添付ファイル合計がBotの取得上限（{config['max_download_size_mb']}MB）を超えています。"
+                        )
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    total_bytes += len(chunk)
+                    if total_bytes > max_total_bytes:
+                        raise RuntimeError(
+                            f"Misskey投稿の添付ファイル合計がBotの取得上限（{config['max_download_size_mb']}MB）を超えています。"
+                        )
+                    output.write(chunk)
+        except Exception:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if written <= 0:
+            target.unlink(missing_ok=True)
+            raise RuntimeError("Misskeyから空の添付ファイルが返されました。")
+        downloaded.append(target)
+
+    if not downloaded:
+        raise FileNotFoundError(
+            "Misskey.io投稿に添付ファイルはありますが、許可された画像・動画・音声ファイルを取得できませんでした。"
+        )
+
+    user = note.get("user") if isinstance(note.get("user"), dict) else {}
+    media_user = media_note.get("user") if isinstance(media_note.get("user"), dict) else {}
+    if not user:
+        user = media_user
+    username = str(user.get("username") or "").strip()
+    host = str(user.get("host") or "").strip()
+    display_name = str(user.get("name") or username or "Misskeyユーザー").strip()
+    uploader_id = f"{username}@{host}" if username and host else username
+
+    post_text = note.get("text")
+    if not isinstance(post_text, str) or not post_text.strip():
+        post_text = media_note.get("text") if isinstance(media_note.get("text"), str) else ""
+    content_warning = note.get("cw")
+    if not isinstance(content_warning, str) or not content_warning.strip():
+        content_warning = media_note.get("cw") if isinstance(media_note.get("cw"), str) else ""
+    if content_warning:
+        post_text = f"CW: {content_warning.strip()}\n\n{post_text or ''}".strip()
+    if not post_text:
+        post_text = "（投稿本文なし）"
+    metadata: dict[str, Any] = {
+        "uploader": display_name,
+        "uploader_id": uploader_id,
+        "description": post_text,
+        "platform": "Misskey.io",
+    }
+    selected, media_type = _choose_media_files(downloaded)
+    logger.info("Misskey.io投稿の取得に成功しました (note_id=%s、ファイル数=%s、合計%.2f MiB)", note_id, len(selected), total_bytes / 1048576)
+    return selected, metadata, media_type
+
 def _read_metadata_only(url: str, logger: logging.Logger) -> dict[str, Any]:
     """Try to retrieve author and text for image-only statuses without downloading media."""
     try:
@@ -574,7 +801,9 @@ def download_media_sync(
     ffmpeg_path: str | None,
     logger: logging.Logger,
 ) -> tuple[list[Path], dict[str, Any], str]:
-    """Download Pixiv or X media using the corresponding supported extractor."""
+    """Download Misskey.io, Pixiv, or X media using the corresponding extractor."""
+    if is_misskey_url(url):
+        return _download_misskey_with_api(url, output_dir, config, logger)
     if is_pixiv_url(url):
         return _download_pixiv_with_gallery_dl(url, output_dir, config, ffmpeg_path, logger)
 
@@ -1063,12 +1292,12 @@ class XVideoBot(discord.Client):
             self.monitored_ids.add(target.id)
             try:
                 self._persist_monitored_channel_ids()
-            except OSError as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 self.monitored_ids = previous_ids
                 self.config["monitored_channel_ids"] = sorted(previous_ids)
                 self.logger.exception("監視チャンネル設定の保存に失敗しました")
                 await interaction.response.send_message(
-                    f"設定を保存できませんでした: `{type(exc).__name__}`。Botフォルダーの書き込み権限を確認してください。",
+                    f"config.json への保存に失敗しました: `{type(exc).__name__}`。Botフォルダーの書き込み権限と config.json の状態を確認してください。",
                     ephemeral=True,
                 )
                 return
@@ -1088,7 +1317,7 @@ class XVideoBot(discord.Client):
                 if missing:
                     warning = "\n\n⚠️ Botに不足している可能性がある権限: " + "、".join(missing)
             await interaction.response.send_message(
-                f"✅ {target.mention} を自動変換チャンネルに追加しました。再起動は不要です。{warning}",
+                f"✅ {target.mention} を自動変換チャンネルに追加し、config.json に保存しました。再起動は不要です。{warning}",
                 ephemeral=True,
             )
             self.logger.info("スラッシュコマンドで監視チャンネルを追加しました (guild_id=%s, channel_id=%s, user_id=%s)", guild.id, target.id, interaction.user.id)
@@ -1117,18 +1346,18 @@ class XVideoBot(discord.Client):
             self.monitored_ids.discard(target.id)
             try:
                 self._persist_monitored_channel_ids()
-            except OSError as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 self.monitored_ids = previous_ids
                 self.config["monitored_channel_ids"] = sorted(previous_ids)
                 self.logger.exception("監視チャンネル設定の保存に失敗しました")
                 await interaction.response.send_message(
-                    f"設定を保存できませんでした: `{type(exc).__name__}`。Botフォルダーの書き込み権限を確認してください。",
+                    f"config.json への保存に失敗しました: `{type(exc).__name__}`。Botフォルダーの書き込み権限と config.json の状態を確認してください。",
                     ephemeral=True,
                 )
                 return
 
             await interaction.response.send_message(
-                f"✅ {target.mention} を自動変換チャンネルから削除しました。再起動は不要です。",
+                f"✅ {target.mention} を自動変換チャンネルから削除し、config.json に保存しました。再起動は不要です。",
                 ephemeral=True,
             )
             self.logger.info("スラッシュコマンドで監視チャンネルを削除しました (guild_id=%s, channel_id=%s, user_id=%s)", guild.id, target.id, interaction.user.id)
@@ -1595,17 +1824,9 @@ class XVideoBot(discord.Client):
         return True
 
     def _persist_config(self) -> None:
-        """Atomically save the serializable runtime configuration to config.json."""
-        serializable = {key: value for key, value in self.config.items() if not key.startswith("_")}
-        temporary_path = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-        try:
-            temporary_path.write_text(
-                json.dumps(serializable, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            os.replace(temporary_path, CONFIG_PATH)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        """Save all runtime settings to this bot folder's config.json."""
+        write_config_json(CONFIG_PATH, self.config)
+        self.logger.info("設定を config.json に保存しました: %s", CONFIG_PATH)
 
     def _persist_monitored_channel_ids(self) -> None:
         """Save monitored channel IDs and the full runtime configuration."""
@@ -1863,11 +2084,11 @@ class XVideoBot(discord.Client):
                         download_media_sync, job.url, job_dir, self.config, self.ffmpeg_path, self.logger
                     )
                 except Exception as exc:
-                    self.logger.exception("Xメディアの取得に失敗しました (投稿ID=%s)", job.status_id)
+                    self.logger.exception("投稿メディアの取得に失敗しました (投稿ID=%s)", job.status_id)
                     detail = safe_exception_summary(exc, 800)
                     raise RuntimeError(
                         f"メディアを取得できませんでした: {detail}. "
-                        "X側の仕様変更・一時制限の場合はupdate.batを実行してください。"
+                        "投稿元サイトの仕様変更・一時制限の場合はupdate.batを実行し、logs/bot.logを確認してください。"
                     ) from exc
 
                 if not media_paths:
@@ -1948,7 +2169,7 @@ class XVideoBot(discord.Client):
                         raise RuntimeError(f"未対応のメディア種別です: {media_type}")
 
                 base_names: list[str] = []
-                platform_prefix = "pixiv" if is_pixiv_url(job.url) else "x"
+                platform_prefix = "pixiv" if is_pixiv_url(job.url) else ("misskey" if is_misskey_url(job.url) else "x")
                 for index, path in enumerate(upload_paths, start=1):
                     suffix = path.suffix.lower()
                     if media_type == "image":
@@ -2018,6 +2239,10 @@ class XVideoBot(discord.Client):
             display_metadata.setdefault("platform", "Pixiv")
             if channel_display.get("heading") == "X投稿情報":
                 channel_display["heading"] = "Pixiv投稿情報"
+        elif is_misskey_url(job.url):
+            display_metadata.setdefault("platform", "Misskey.io")
+            if channel_display.get("heading") == "X投稿情報":
+                channel_display["heading"] = "Misskey投稿情報"
         content = format_post_metadata(display_metadata, job.url, max_chars=1850, settings=channel_display)
         batch_count = (len(paths) + 9) // 10
         for batch_index, start in enumerate(range(0, len(paths), 10)):

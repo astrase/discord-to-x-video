@@ -1,8 +1,11 @@
 """Pure-Python helpers for the Discord X video bot (no Discord dependency)."""
 from __future__ import annotations
 
+import json
+import os
 import re
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -14,6 +17,7 @@ _STATUS_ID_RE = re.compile(r"^[0-9]{1,25}$")
 _SPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _PIXIV_ID_RE = re.compile(r"^[0-9]{1,25}$")
+_MISSKEY_NOTE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _PIXIV_HOSTS = {"pixiv.net", "www.pixiv.net", "touch.pixiv.net"}
 _PIXIV_LOCALES = {"en", "ja", "zh", "zh-tw", "ko", "th", "id", "de", "fr", "es", "vi"}
 
@@ -447,12 +451,50 @@ def normalize_pixiv_url(candidate: str) -> tuple[str, str] | None:
     return None
 
 
+def normalize_misskey_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a public Misskey.io note URL and return its canonical URL/key.
+
+    Only individual note pages on misskey.io are accepted. The note ID is
+    validated as an opaque Misskey ID; user/profile and arbitrary API URLs are
+    intentionally rejected.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in {"misskey.io", "www.misskey.io"}:
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 2 or parts[0].lower() != "notes":
+        return None
+    note_id = parts[1]
+    if not _MISSKEY_NOTE_ID_RE.fullmatch(note_id):
+        return None
+    return f"https://misskey.io/notes/{note_id}", f"misskey_{note_id}"
+
+
 def normalize_media_url(candidate: str) -> tuple[str, str] | None:
-    """Validate a supported X/Twitter or Pixiv media URL."""
+    """Validate a supported X/Twitter, Pixiv, or Misskey.io media URL."""
     normalized_x = normalize_x_url(candidate)
     if normalized_x is not None:
         return normalized_x
-    return normalize_pixiv_url(candidate)
+    normalized_pixiv = normalize_pixiv_url(candidate)
+    if normalized_pixiv is not None:
+        return normalized_pixiv
+    return normalize_misskey_url(candidate)
+
+
+def is_misskey_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to Misskey.io."""
+    try:
+        return (urlsplit(url).hostname or "").lower() in {"misskey.io", "www.misskey.io"}
+    except ValueError:
+        return False
 
 
 def is_pixiv_url(url: str) -> bool:
@@ -464,7 +506,7 @@ def is_pixiv_url(url: str) -> bool:
 
 
 def extract_media_urls(text: str) -> list[tuple[str, str]]:
-    """Extract unique supported X/Pixiv links from message text in order."""
+    """Extract unique supported X, Pixiv, and Misskey.io links in message order."""
     found: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):
@@ -632,3 +674,42 @@ class DedupStore:
 
     def close(self) -> None:
         self.connection.close()
+
+
+def write_config_json(path: Path, config: dict[str, object]) -> None:
+    """Atomically save a serializable bot configuration JSON file.
+
+    Runtime-only keys prefixed with an underscore are omitted. The temporary
+    file is created beside config.json so os.replace remains atomic on Windows.
+    The written file is read back before the function reports success.
+    """
+    destination = Path(path).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    serializable = {key: value for key, value in config.items() if not key.startswith("_")}
+    encoded = json.dumps(serializable, ensure_ascii=False, indent=2) + "\n"
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=destination.name + ".",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        os.replace(temporary_path, destination)
+        temporary_path = None
+
+        with destination.open("r", encoding="utf-8") as stream:
+            persisted = json.load(stream)
+        if persisted != serializable:
+            raise OSError(f"config.json の保存後検証に失敗しました: {destination}")
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
