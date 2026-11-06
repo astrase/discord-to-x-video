@@ -1,4 +1,4 @@
-# Discord X（Twitter）・Pixiv 画像／動画／音声自動ダウンロードBot
+# discordチャンネル自動変換bot
 
 Windows 11上で動作するローカルBotです。指定したDiscordチャンネルにX/Twitterの投稿リンク、FixupX/FxTwitter系リンク（`fixupx.com`、`xfixup.com`、`fxtwitter.com`、`twittpr.com`）、録音公開済みのX Spacesリンク（`https://x.com/i/spaces/スペースID`）、またはPixivの作品リンク（`https://www.pixiv.net/artworks/作品ID`）が投稿されると、メディア種別を自動判定してダウンロードし、**画像・動画・音声ファイルと元リンクを同じDiscordメッセージに添付して投稿**します。Xの動画・音声は主にyt-dlp、X画像とPixiv作品はgallery-dlを使用します。監視対象チャンネルでは通常ユーザーの投稿に加え、Webhookが送信したメッセージ本文・Embed内のリンクも検出します。Discordのリンク埋め込みプレビューは抑制し、取得できた投稿者名・アカウント名・投稿本文をテキストとして追加し、リンクは「ソース: URL」と表示します。プロフィールURLと投稿日・時刻は表示しません。アップロードが成功すると、元のリンクメッセージを自動削除します（削除権限が必要です）。
 
