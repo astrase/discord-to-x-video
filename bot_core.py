@@ -1,8 +1,11 @@
 """Pure-Python helpers for the Discord X video bot (no Discord dependency)."""
 from __future__ import annotations
 
+import json
+import os
 import re
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -14,6 +17,7 @@ _STATUS_ID_RE = re.compile(r"^[0-9]{1,25}$")
 _SPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _PIXIV_ID_RE = re.compile(r"^[0-9]{1,25}$")
+_MISSKEY_NOTE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _PIXIV_HOSTS = {"pixiv.net", "www.pixiv.net", "touch.pixiv.net"}
 _PIXIV_LOCALES = {"en", "ja", "zh", "zh-tw", "ko", "th", "id", "de", "fr", "es", "vi"}
 
@@ -79,16 +83,35 @@ def looks_like_auth_error(exc: BaseException) -> bool:
     return any(hint in message for hint in hints)
 
 
+def find_default_cookie_file(base_dir: Path) -> Path | None:
+    """Find an optional Netscape cookies.txt beside the bot without requiring config edits."""
+    candidate = Path(base_dir) / "cookies.txt"
+    try:
+        return candidate.resolve() if candidate.is_file() else None
+    except OSError:
+        return None
+
+
 def browser_cookie_lock_guidance(*messages: object) -> str:
-    """Return actionable guidance when Chromium-family cookie storage is locked."""
+    """Return actionable guidance for Chromium cookie lock/decryption failures."""
     combined = " ".join(str(message) for message in messages).casefold()
+    if "failed to decrypt with dpapi" in combined:
+        return (
+            "WindowsがBrave/Chrome系ブラウザーのCookieをDPAPIで復号できませんでした。"
+            "この問題はブラウザーを閉じるだけでは直らない場合があります。"
+            "Botをブラウザーと同じWindowsユーザーの通常権限で起動していることを確認してください。"
+            "解消しない場合は、FirefoxでXにログインし、Netscape形式のcookies.txtをエクスポートして、"
+            "Botのbot.pyと同じフォルダーに cookies.txt という名前で置いてください。"
+            "次回からconfig.jsonのcookies_fileが空欄でも自動で最優先利用します。"
+            "cookies.txtはログイン情報なので、Discordやチャットに送らず、ZIPにも含めないでください。"
+        )
     if "could not copy chrome cookie database" in combined:
         return (
             "Brave/ChromeのCookieデータベースを読み取れませんでした。Windowsではブラウザーが起動中、"
             "またはバックグラウンドで残っていると発生します。Braveをメニューから終了し、"
             "タスクマネージャーの詳細で残った brave.exe をすべて終了してから再試行してください。"
-            "Braveを開いたまま使う場合は、FirefoxにもXでログインしておき、"
-            "Firefoxだけを使う設定にしてください。"
+            "それでも解消しない場合は、FirefoxからNetscape形式のcookies.txtをエクスポートして"
+            "Botフォルダーに置いてください。Botはこのファイルを自動検出します。"
         )
     return ""
 
@@ -192,7 +215,10 @@ def normalize_display_settings(value: object) -> dict[str, object]:
     raw_channels = value.get("channels", {})
     if not isinstance(raw_channels, dict):
         raise ValueError("display_settings.channels はチャンネルIDをキーにしたJSONオブジェクトにしてください。")
-    channels: dict[int, dict[str, object]] = {}
+    # Channel entries may be a reusable group name, a group plus overrides,
+    # or a channel-specific settings object. Preserve group references so
+    # changing a named profile also updates every channel assigned to it.
+    channels: dict[int, object] = {}
     for raw_id, raw_profile in raw_channels.items():
         try:
             channel_id = int(raw_id)
@@ -211,7 +237,7 @@ def normalize_display_settings(value: object) -> dict[str, object]:
                     f"display_settings.channels.{channel_id} が参照するグループがありません: {raw_profile!r}。"
                     "display_settings.groups にグループを定義してください。"
                 )
-            channels[channel_id] = dict(groups[group_name])
+            channels[channel_id] = group_name
             continue
 
         if not isinstance(raw_profile, dict):
@@ -230,9 +256,16 @@ def normalize_display_settings(value: object) -> dict[str, object]:
                     "display_settings.groups にグループを定義してください。"
                 )
         base = dict(groups[group_name]) if group_name else {}
-        channels[channel_id] = _normalize_display_profile(
+        normalized_profile = _normalize_display_profile(
             profile_values, base=base, context=f"channels.{channel_id}"
         )
+        if group_name:
+            # Store only the explicit overrides alongside the group reference.
+            # Missing fields continue to inherit updates to that named group.
+            overrides = {key: normalized_profile[key] for key in profile_values}
+            channels[channel_id] = {"group": group_name, **overrides}
+        else:
+            channels[channel_id] = normalized_profile
 
     return {"default": default, "groups": groups, "channels": channels}
 
@@ -241,14 +274,53 @@ def resolve_display_settings(settings: object, channel_id: int | str) -> dict[st
     """Resolve display settings for one channel, including reusable groups."""
     normalized = normalize_display_settings(settings)
     default = dict(normalized["default"])  # type: ignore[arg-type]
+    groups = normalized["groups"]  # type: ignore[assignment]
     channels = normalized["channels"]  # type: ignore[assignment]
     try:
         numeric_id = int(channel_id)
     except (TypeError, ValueError):
         numeric_id = -1
-    overrides = channels.get(numeric_id, {})  # type: ignore[union-attr]
-    default.update(overrides)
+    channel_profile = channels.get(numeric_id, {})  # type: ignore[union-attr]
+    if isinstance(channel_profile, str):
+        default.update(groups.get(channel_profile, {}))  # type: ignore[union-attr]
+    elif isinstance(channel_profile, dict):
+        group_name = channel_profile.get("group")
+        if isinstance(group_name, str):
+            default.update(groups.get(group_name, {}))  # type: ignore[union-attr]
+        default.update({key: value for key, value in channel_profile.items() if key != "group"})
     return default
+
+
+def normalize_channel_bool_overrides(value: object, *, setting_name: str) -> dict[int, bool]:
+    """Validate per-channel boolean overrides stored in config.json."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{setting_name} はチャンネルIDをキーにしたJSONオブジェクトにしてください。")
+    normalized: dict[int, bool] = {}
+    for raw_channel_id, raw_enabled in value.items():
+        try:
+            channel_id = int(raw_channel_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{setting_name} のチャンネルIDが整数ではありません: {raw_channel_id!r}") from exc
+        if channel_id <= 0:
+            raise ValueError(f"{setting_name} のチャンネルIDは正の整数にしてください: {raw_channel_id!r}")
+        if channel_id in normalized:
+            raise ValueError(f"{setting_name} に重複するチャンネルIDがあります: {channel_id}")
+        if not isinstance(raw_enabled, bool):
+            raise ValueError(f"{setting_name}.{channel_id} は true または false にしてください。")
+        normalized[channel_id] = raw_enabled
+    return normalized
+
+
+def resolve_channel_bool_setting(default: bool, overrides: object, channel_id: int | str) -> bool:
+    """Return a global boolean default overridden by an optional channel value."""
+    normalized = normalize_channel_bool_overrides(overrides, setting_name="channel_bool_overrides")
+    try:
+        numeric_id = int(channel_id)
+    except (TypeError, ValueError):
+        numeric_id = -1
+    return normalized.get(numeric_id, default)
 
 
 def format_post_metadata(
@@ -398,12 +470,50 @@ def normalize_pixiv_url(candidate: str) -> tuple[str, str] | None:
     return None
 
 
+def normalize_misskey_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a public Misskey.io note URL and return its canonical URL/key.
+
+    Only individual note pages on misskey.io are accepted. The note ID is
+    validated as an opaque Misskey ID; user/profile and arbitrary API URLs are
+    intentionally rejected.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in {"misskey.io", "www.misskey.io"}:
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 2 or parts[0].lower() != "notes":
+        return None
+    note_id = parts[1]
+    if not _MISSKEY_NOTE_ID_RE.fullmatch(note_id):
+        return None
+    return f"https://misskey.io/notes/{note_id}", f"misskey_{note_id}"
+
+
 def normalize_media_url(candidate: str) -> tuple[str, str] | None:
-    """Validate a supported X/Twitter or Pixiv media URL."""
+    """Validate a supported X/Twitter, Pixiv, or Misskey.io media URL."""
     normalized_x = normalize_x_url(candidate)
     if normalized_x is not None:
         return normalized_x
-    return normalize_pixiv_url(candidate)
+    normalized_pixiv = normalize_pixiv_url(candidate)
+    if normalized_pixiv is not None:
+        return normalized_pixiv
+    return normalize_misskey_url(candidate)
+
+
+def is_misskey_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to Misskey.io."""
+    try:
+        return (urlsplit(url).hostname or "").lower() in {"misskey.io", "www.misskey.io"}
+    except ValueError:
+        return False
 
 
 def is_pixiv_url(url: str) -> bool:
@@ -415,7 +525,7 @@ def is_pixiv_url(url: str) -> bool:
 
 
 def extract_media_urls(text: str) -> list[tuple[str, str]]:
-    """Extract unique supported X/Pixiv links from message text in order."""
+    """Extract unique supported X, Pixiv, and Misskey.io links in message order."""
     found: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):
@@ -583,3 +693,42 @@ class DedupStore:
 
     def close(self) -> None:
         self.connection.close()
+
+
+def write_config_json(path: Path, config: dict[str, object]) -> None:
+    """Atomically save a serializable bot configuration JSON file.
+
+    Runtime-only keys prefixed with an underscore are omitted. The temporary
+    file is created beside config.json so os.replace remains atomic on Windows.
+    The written file is read back before the function reports success.
+    """
+    destination = Path(path).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    serializable = {key: value for key, value in config.items() if not key.startswith("_")}
+    encoded = json.dumps(serializable, ensure_ascii=False, indent=2) + "\n"
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=destination.name + ".",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        os.replace(temporary_path, destination)
+        temporary_path = None
+
+        with destination.open("r", encoding="utf-8") as stream:
+            persisted = json.load(stream)
+        if persisted != serializable:
+            raise OSError(f"config.json の保存後検証に失敗しました: {destination}")
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
