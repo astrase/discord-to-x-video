@@ -18,6 +18,11 @@ _SPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _PIXIV_ID_RE = re.compile(r"^[0-9]{1,25}$")
 _MISSKEY_NOTE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
+_BLUESKY_HANDLE_RE = re.compile(r"^(?:did:plc:[a-z0-9]{10,40}|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)$")
+_BLUESKY_POST_ID_RE = re.compile(r"^[A-Za-z0-9]{8,20}$")
+_INSTAGRAM_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{8,20}$")
+_INSTAGRAM_USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+_INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
 _PIXIV_HOSTS = {"pixiv.net", "www.pixiv.net", "touch.pixiv.net"}
 _PIXIV_LOCALES = {"en", "ja", "zh", "zh-tw", "ko", "th", "id", "de", "fr", "es", "vi"}
 
@@ -497,15 +502,82 @@ def normalize_misskey_url(candidate: str) -> tuple[str, str] | None:
     return f"https://misskey.io/notes/{note_id}", f"misskey_{note_id}"
 
 
+def normalize_bluesky_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a single Bluesky post URL and return its canonical URL/key.
+
+    Only individual post pages (bsky.app/profile/<handle>/post/<rkey>) are
+    accepted; profile, feed, and list pages are intentionally excluded.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in {"bsky.app", "www.bsky.app"}:
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 4 or parts[0].lower() != "profile" or parts[2].lower() != "post":
+        return None
+    handle, post_id = parts[1], parts[3]
+    if not _BLUESKY_HANDLE_RE.fullmatch(handle) or not _BLUESKY_POST_ID_RE.fullmatch(post_id):
+        return None
+    return f"https://bsky.app/profile/{handle}/post/{post_id}", f"bluesky_{handle.lower()}_{post_id}"
+
+
+def normalize_instagram_url(candidate: str) -> tuple[str, str] | None:
+    """Validate a single Instagram post/reel URL and return a canonical URL/key.
+
+    Only individual /p/<code>/ and /reel/<code>/ pages are accepted (with or
+    without the leading username segment); stories, profiles, and explore
+    pages are intentionally excluded.
+    """
+    candidate = candidate.strip().rstrip(_TRAILING_PUNCTUATION)
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https" or host not in _INSTAGRAM_HOSTS:
+            return None
+        if parsed.username is not None or parsed.password is not None or parsed.port is not None:
+            return None
+    except ValueError:
+        return None
+
+    parts = [part for part in parsed.path.split("/") if part]
+    kind: str | None = None
+    code: str | None = None
+    if len(parts) == 2 and parts[0].lower() in {"p", "reel", "reels"}:
+        kind, code = parts[0].lower(), parts[1]
+    elif (
+        len(parts) == 3
+        and parts[1].lower() in {"p", "reel", "reels"}
+        and _INSTAGRAM_USERNAME_RE.fullmatch(parts[0])
+    ):
+        kind, code = parts[1].lower(), parts[2]
+    if kind is None or code is None or not _INSTAGRAM_CODE_RE.fullmatch(code):
+        return None
+    canonical_kind = "reel" if kind in {"reel", "reels"} else "p"
+    return f"https://www.instagram.com/{canonical_kind}/{code}/", f"instagram_{code}"
+
+
 def normalize_media_url(candidate: str) -> tuple[str, str] | None:
-    """Validate a supported X/Twitter, Pixiv, or Misskey.io media URL."""
+    """Validate a supported X/Twitter, Pixiv, Misskey.io, Bluesky, or Instagram media URL."""
     normalized_x = normalize_x_url(candidate)
     if normalized_x is not None:
         return normalized_x
     normalized_pixiv = normalize_pixiv_url(candidate)
     if normalized_pixiv is not None:
         return normalized_pixiv
-    return normalize_misskey_url(candidate)
+    normalized_misskey = normalize_misskey_url(candidate)
+    if normalized_misskey is not None:
+        return normalized_misskey
+    normalized_bluesky = normalize_bluesky_url(candidate)
+    if normalized_bluesky is not None:
+        return normalized_bluesky
+    return normalize_instagram_url(candidate)
 
 
 def is_misskey_url(url: str) -> bool:
@@ -524,8 +596,24 @@ def is_pixiv_url(url: str) -> bool:
         return False
 
 
+def is_bluesky_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to Bluesky."""
+    try:
+        return (urlsplit(url).hostname or "").lower() in {"bsky.app", "www.bsky.app"}
+    except ValueError:
+        return False
+
+
+def is_instagram_url(url: str) -> bool:
+    """Return whether a previously validated URL belongs to Instagram."""
+    try:
+        return (urlsplit(url).hostname or "").lower() in _INSTAGRAM_HOSTS
+    except ValueError:
+        return False
+
+
 def extract_media_urls(text: str) -> list[tuple[str, str]]:
-    """Extract unique supported X, Pixiv, and Misskey.io links in message order."""
+    """Extract unique supported X, Pixiv, Misskey.io, Bluesky, and Instagram links in message order."""
     found: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
     for match in _URL_CANDIDATE_RE.finditer(text or ""):

@@ -35,7 +35,7 @@ except ImportError as exc:
 from bot_core import (
     AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS,
     DedupStore, classify_media_paths, extract_media_urls, file_size_bytes,
-    format_post_metadata, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
+    format_post_metadata, is_bluesky_url, is_instagram_url, is_misskey_url, is_pixiv_url, mb_to_bytes, normalize_cookie_browser,
     normalize_cookie_browsers, normalize_display_settings, resolve_display_settings, should_ignore_bot_message,
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, find_default_cookie_file, normalize_channel_bool_overrides,
@@ -565,6 +565,96 @@ def _download_pixiv_with_gallery_dl(
 
 
 
+def _read_bluesky_sidecar_metadata(output_dir: Path) -> dict[str, Any]:
+    """Read the first gallery-dl metadata sidecar for a Bluesky post."""
+    candidates = sorted(
+        (path for path in output_dir.rglob("*.json")),
+        key=lambda path: path.name.casefold(),
+    )
+    for path in candidates:
+        try:
+            with path.open("r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            data = data[0]
+        if not isinstance(data, dict):
+            continue
+        author_value = data.get("author") or data.get("user")
+        uploader: Any = None
+        uploader_id: Any = None
+        if isinstance(author_value, dict):
+            uploader = author_value.get("displayName") or author_value.get("name") or author_value.get("handle")
+            uploader_id = author_value.get("handle") or author_value.get("did")
+        elif isinstance(author_value, str):
+            uploader = author_value
+        uploader_id = uploader_id or data.get("author_handle") or data.get("handle")
+        text_value = data.get("text") or data.get("description")
+        if text_value is None and isinstance(data.get("record"), dict):
+            text_value = data["record"].get("text")
+        metadata = {
+            "platform": "Bluesky",
+            "description": text_value,
+            "uploader": uploader,
+            "uploader_id": uploader_id,
+        }
+        if any(metadata.get(key) for key in ("description", "uploader", "uploader_id")):
+            return {key: value for key, value in metadata.items() if value is not None}
+    return {"platform": "Bluesky"}
+
+
+def _download_bluesky_with_gallery_dl(
+    url: str,
+    output_dir: Path,
+    config: dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[list[Path], dict[str, Any], str]:
+    """Download one public Bluesky post's media with gallery-dl.
+
+    Public posts need no account. Login-walled or age-restricted posts fail
+    here with gallery-dl's own diagnostic instead of being bypassed.
+    """
+    media_dir = output_dir / "bluesky_media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable, "-m", "gallery_dl", "--config-ignore",
+        "--quiet", "--no-mtime", "--no-part", "--windows-filenames",
+        "--directory", str(media_dir), "--filesize-max", f"{config['max_download_size_mb']}M",
+        "--write-metadata", url,
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=240, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("gallery-dlがインストールされていません。setup.bat または update.bat を実行してください。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Blueskyのメディア取得がタイムアウトしました。") from exc
+
+    media_paths = [
+        path for path in media_dir.rglob("*")
+        if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS
+        and not path.name.lower().endswith((".part", ".tmp"))
+        and path.stat().st_size > 0
+    ]
+    if result.returncode != 0:
+        stderr_text = result.stderr or ""
+        logger.warning("Bluesky gallery-dl取得失敗 (終了コード=%s): %s", result.returncode, stderr_text[-1200:])
+        if not media_paths:
+            diagnostic = safe_exception_summary(RuntimeError(stderr_text or "gallery-dlからファイルが返りませんでした"), 600)
+            raise RuntimeError(f"Bluesky取得失敗 (gallery-dl終了コード {result.returncode}): {diagnostic}")
+    if not media_paths:
+        raise FileNotFoundError(
+            "Blueskyから添付できる画像・動画を取得できませんでした。公開範囲と logs/bot.log を確認してください。"
+        )
+    metadata = _read_bluesky_sidecar_metadata(media_dir)
+    selected, media_type = _choose_media_files(media_paths)
+    return selected, metadata, media_type
+
+
 _MISSKEY_MEDIA_HOSTS = (
     "misskey.io",
     "misskeyusercontent.jp",
@@ -808,11 +898,15 @@ def download_media_sync(
     ffmpeg_path: str | None,
     logger: logging.Logger,
 ) -> tuple[list[Path], dict[str, Any], str]:
-    """Download Misskey.io, Pixiv, or X media using the corresponding extractor."""
+    """Download Misskey.io, Pixiv, Bluesky, Instagram, or X media using the corresponding extractor."""
     if is_misskey_url(url):
         return _download_misskey_with_api(url, output_dir, config, logger)
     if is_pixiv_url(url):
         return _download_pixiv_with_gallery_dl(url, output_dir, config, ffmpeg_path, logger)
+    if is_bluesky_url(url):
+        return _download_bluesky_with_gallery_dl(url, output_dir, config, logger)
+    # Instagram falls through to the yt-dlp path below (with the gallery-dl
+    # image fallback); browser cookies are reused the same way as for X.
 
     output_template = str(output_dir / "%(id)s.%(ext)s")
     params: dict[str, Any] = {
@@ -2181,7 +2275,13 @@ class XVideoBot(discord.Client):
                         raise RuntimeError(f"未対応のメディア種別です: {media_type}")
 
                 base_names: list[str] = []
-                platform_prefix = "pixiv" if is_pixiv_url(job.url) else ("misskey" if is_misskey_url(job.url) else "x")
+                platform_prefix = (
+                    "pixiv" if is_pixiv_url(job.url)
+                    else "misskey" if is_misskey_url(job.url)
+                    else "bluesky" if is_bluesky_url(job.url)
+                    else "instagram" if is_instagram_url(job.url)
+                    else "x"
+                )
                 for index, path in enumerate(upload_paths, start=1):
                     suffix = path.suffix.lower()
                     if media_type == "image":
@@ -2255,6 +2355,14 @@ class XVideoBot(discord.Client):
             display_metadata.setdefault("platform", "Misskey.io")
             if channel_display.get("heading") == "X投稿情報":
                 channel_display["heading"] = "Misskey投稿情報"
+        elif is_bluesky_url(job.url):
+            display_metadata.setdefault("platform", "Bluesky")
+            if channel_display.get("heading") == "X投稿情報":
+                channel_display["heading"] = "Bluesky投稿情報"
+        elif is_instagram_url(job.url):
+            display_metadata.setdefault("platform", "Instagram")
+            if channel_display.get("heading") == "X投稿情報":
+                channel_display["heading"] = "Instagram投稿情報"
         content = format_post_metadata(display_metadata, job.url, max_chars=1850, settings=channel_display)
         batch_count = (len(paths) + 9) // 10
         for batch_index, start in enumerate(range(0, len(paths), 10)):
