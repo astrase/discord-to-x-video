@@ -39,7 +39,7 @@ from bot_core import (
     normalize_cookie_browsers, normalize_display_settings, resolve_display_settings, should_ignore_bot_message,
     message_text_for_url_detection, positive_int, looks_like_auth_error,
     browser_cookie_lock_guidance, find_default_cookie_file, normalize_channel_bool_overrides,
-    resolve_channel_bool_setting, write_config_json,
+    resolve_channel_bool_setting, write_config_json, sanitize_webhook_username, split_message_content,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -1358,6 +1358,8 @@ class XVideoBot(discord.Client):
         self._register_channel_commands()
         self._register_display_commands()
         self._register_duplicate_commands()
+        self._clone_running = False
+        self._register_clone_commands()
 
     def _register_channel_commands(self) -> None:
         """Register administrator-only slash commands for runtime channel management."""
@@ -1531,6 +1533,7 @@ class XVideoBot(discord.Client):
                 ("show_original_link", "元リンク"),
             )
             values = [f"{label}: {'表示' if profile.get(key) else '非表示'}" for key, label in labels]
+            values.append(f"埋め込み: {'なし' if profile.get('suppress_embeds', True) else 'あり'}")
             heading = str(profile.get("heading", ""))
             values.append(f"見出し: {heading if heading else 'なし'}")
             return " / ".join(values)
@@ -1578,6 +1581,7 @@ class XVideoBot(discord.Client):
             show_account_name: bool,
             show_post_text: bool,
             show_original_link: bool,
+            suppress_embeds: bool = True,
             heading: str | None = None,
         ) -> None:
             if not await self._authorize_channel_command(interaction):
@@ -1604,6 +1608,7 @@ class XVideoBot(discord.Client):
                 "show_account_name": show_account_name,
                 "show_post_text": show_post_text,
                 "show_original_link": show_original_link,
+                "suppress_embeds": suppress_embeds,
                 "heading": (heading or "").strip()[:80],
             }
             groups[name] = profile
@@ -1677,6 +1682,7 @@ class XVideoBot(discord.Client):
             show_account_name: bool | None = None,
             show_post_text: bool | None = None,
             show_original_link: bool | None = None,
+            suppress_embeds: bool | None = None,
             heading: str | None = None,
             channel: discord.TextChannel | None = None,
         ) -> None:
@@ -1693,6 +1699,7 @@ class XVideoBot(discord.Client):
                 "show_account_name": show_account_name,
                 "show_post_text": show_post_text,
                 "show_original_link": show_original_link,
+                "suppress_embeds": suppress_embeds,
             }
             changes = {key: value for key, value in changes.items() if value is not None}
             if heading is not None:
@@ -1741,6 +1748,7 @@ class XVideoBot(discord.Client):
             show_account_name="@アカウント名を表示するか",
             show_post_text="投稿本文を表示するか",
             show_original_link="元投稿リンクを表示するか",
+            suppress_embeds="リンクの埋め込みプレビューを消すか（true=消す）",
             heading="任意の見出し。空欄なら見出しなし",
         )(create_profile)
         set_profile = discord.app_commands.guild_only()(set_profile)
@@ -1756,6 +1764,7 @@ class XVideoBot(discord.Client):
             show_account_name="@アカウント名（true=表示 / false=非表示）",
             show_post_text="投稿本文（true=表示 / false=非表示）",
             show_original_link="元投稿リンク（true=表示 / false=非表示）",
+            suppress_embeds="リンクの埋め込みプレビュー（true=消す / false=出す）",
             heading="見出し。空欄にすると見出しを消します。",
             channel="設定するチャンネル。省略するとコマンドを実行したチャンネルです。",
         )(set_items)
@@ -1910,6 +1919,255 @@ class XVideoBot(discord.Client):
         )
         for name, description, callback in commands:
             self.tree.add_command(discord.app_commands.Command(name=name, description=description, callback=callback))
+
+    def _register_clone_commands(self) -> None:
+        """Register commands that copy message history with webhooks.
+
+        The original author name/avatar are reused through a webhook, the
+        same approach as Xenon's premium backups, but with no per-channel
+        message cap. Timestamps, reactions, pins and threads are not
+        preserved (Discord webhooks cannot set them).
+        """
+
+        async def clone_channel(
+            interaction: discord.Interaction,
+            source_channel_id: str,
+            target: discord.TextChannel | None = None,
+            limit: int = 0,
+        ) -> None:
+            if not await self._authorize_channel_command(interaction):
+                return
+            guild = interaction.guild
+            dest = target or interaction.channel
+            if guild is None or not isinstance(dest, discord.TextChannel) or dest.guild.id != guild.id:
+                await interaction.response.send_message(
+                    "コピー先はこのサーバー内のテキストチャンネルにしてください。",
+                    ephemeral=True,
+                )
+                return
+            source = self._resolve_clone_source_channel(source_channel_id)
+            if source is None:
+                await interaction.response.send_message(
+                    "コピー元チャンネルが見つかりません。Botが参加しているサーバーのチャンネルIDを指定してください（チャンネルを右クリック→「チャンネルIDをコピー」、開発者モードが必要）。",
+                    ephemeral=True,
+                )
+                return
+            if limit < 0:
+                await interaction.response.send_message("limit は0以上にしてください（0=全件）。", ephemeral=True)
+                return
+            await self._run_clone(interaction, [(source, dest)], limit)
+
+        async def clone_server(
+            interaction: discord.Interaction,
+            source_server_id: str,
+            limit: int = 0,
+        ) -> None:
+            if not await self._authorize_channel_command(interaction):
+                return
+            guild = interaction.guild
+            if guild is None:
+                await interaction.response.send_message("このコマンドはサーバー内で使用してください。", ephemeral=True)
+                return
+            try:
+                source_guild_id = int(str(source_server_id).strip())
+            except ValueError:
+                await interaction.response.send_message("コピー元サーバーIDは数字で指定してください。", ephemeral=True)
+                return
+            source_guild = self.get_guild(source_guild_id)
+            if source_guild is None:
+                await interaction.response.send_message(
+                    "コピー元サーバーが見つかりません。Botがそのサーバーに参加しているか、サーバーIDが正しいか確認してください。",
+                    ephemeral=True,
+                )
+                return
+            if source_guild.id == guild.id:
+                await interaction.response.send_message("コピー元とコピー先が同じサーバーです。別のサーバーIDを指定してください。", ephemeral=True)
+                return
+            if limit < 0:
+                await interaction.response.send_message("limit は0以上にしてください（0=全件）。", ephemeral=True)
+                return
+
+            def channel_key(channel: discord.TextChannel) -> tuple[str, str]:
+                category = channel.category
+                return ((category.name.strip().lower() if category else ""), channel.name.strip().lower())
+
+            sources_by_key: dict[tuple[str, str], list[discord.TextChannel]] = {}
+            for source_channel in sorted(source_guild.text_channels, key=lambda c: (c.category.position if c.category else -1, c.position)):
+                sources_by_key.setdefault(channel_key(source_channel), []).append(source_channel)
+
+            pairs: list[tuple[discord.TextChannel, discord.TextChannel]] = []
+            unmatched: list[str] = []
+            for dest in sorted(guild.text_channels, key=lambda c: (c.category.position if c.category else -1, c.position)):
+                candidates = sources_by_key.get(channel_key(dest))
+                if candidates:
+                    pairs.append((candidates.pop(0), dest))
+                else:
+                    unmatched.append(dest.name)
+            if not pairs:
+                await interaction.response.send_message(
+                    "同名チャンネルが1つも見つかりませんでした。先にサーバーテンプレートで構造を複製してから実行してください。",
+                    ephemeral=True,
+                )
+                return
+            await self._run_clone(interaction, pairs, limit, unmatched_names=unmatched)
+
+        clone_channel = discord.app_commands.guild_only()(clone_channel)
+        clone_channel = discord.app_commands.default_permissions(manage_guild=True)(clone_channel)
+        clone_channel = discord.app_commands.describe(
+            source_channel_id="コピー元チャンネルのID（Botが参加しているサーバーなら別サーバーでも可）",
+            target="コピー先チャンネル。省略するとコマンドを実行したチャンネルです。",
+            limit="コピーする直近の件数。0=全件（既定0）",
+        )(clone_channel)
+        clone_server = discord.app_commands.guild_only()(clone_server)
+        clone_server = discord.app_commands.default_permissions(manage_guild=True)(clone_server)
+        clone_server = discord.app_commands.describe(
+            source_server_id="コピー元サーバーのID（Botが参加している必要があります）",
+            limit="チャンネルごとにコピーする直近の件数。0=全件（既定0）",
+        )(clone_server)
+
+        self.tree.add_command(discord.app_commands.Command(
+            name="clone_channel",
+            description="指定チャンネルのメッセージ履歴をWebhookでこのチャンネルへ複製します",
+            callback=clone_channel,
+        ))
+        self.tree.add_command(discord.app_commands.Command(
+            name="clone_server",
+            description="元サーバーの同名チャンネルから履歴を一括複製します（テンプレート複製後に使用）",
+            callback=clone_server,
+        ))
+
+    def _resolve_clone_source_channel(self, raw_id: object) -> discord.TextChannel | None:
+        try:
+            channel_id = int(str(raw_id).strip())
+        except (TypeError, ValueError):
+            return None
+        channel = self.get_channel(channel_id)
+        return channel if isinstance(channel, discord.TextChannel) else None
+
+    async def _get_clone_webhook(self, target: discord.TextChannel) -> discord.Webhook | None:
+        """Reuse this bot's clone webhook in the target channel, or create it."""
+        try:
+            for webhook in await target.webhooks():
+                if webhook.user is not None and self.user is not None and webhook.user.id == self.user.id:
+                    return webhook
+            return await target.create_webhook(name="History Clone", reason="メッセージ履歴の複製用")
+        except discord.HTTPException:
+            self.logger.exception("複製用Webhookの取得/作成に失敗しました (channel_id=%s)", target.id)
+            return None
+
+    async def _clone_one_channel(
+        self,
+        source: discord.TextChannel,
+        target: discord.TextChannel,
+        limit: int,
+    ) -> dict[str, int]:
+        """Copy one channel's history into the target via webhook.
+
+        Attachments at or under the target guild's upload limit are
+        re-uploaded; larger ones fall back to a source URL line so nothing
+        is silently lost.
+        """
+        counts = {"copied": 0, "skipped": 0, "failed": 0}
+        webhook = await self._get_clone_webhook(target)
+        if webhook is None:
+            counts["failed"] += 1
+            return counts
+        upload_limit = int(getattr(target.guild, "filesize_limit", 0) or DISCORD_STANDARD_UPLOAD_LIMIT_BYTES)
+        history_limit = limit if limit > 0 else None
+        try:
+            async for message in source.history(limit=history_limit, oldest_first=True):
+                if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+                    counts["skipped"] += 1
+                    continue
+                content = message.content or ""
+                files: list[discord.File] = []
+                fallback_urls: list[str] = []
+                for attachment in message.attachments:
+                    if attachment.size and attachment.size > upload_limit:
+                        fallback_urls.append(attachment.url)
+                        continue
+                    try:
+                        files.append(await attachment.to_file(spoiler=attachment.is_spoiler()))
+                    except discord.HTTPException:
+                        fallback_urls.append(attachment.url)
+                if fallback_urls:
+                    note = "\n".join(f"📎 {url}" for url in fallback_urls)
+                    content = f"{content}\n{note}" if content else note
+                embeds = [embed for embed in message.embeds if embed.type == "rich"]
+                if not content and not files and not embeds:
+                    counts["skipped"] += 1
+                    continue
+                username = sanitize_webhook_username(getattr(message.author, "display_name", ""))
+                avatar = getattr(message.author, "display_avatar", None)
+                avatar_url = avatar.url if avatar is not None else None
+                chunks = split_message_content(content) or [""]
+                try:
+                    for index, chunk in enumerate(chunks):
+                        await webhook.send(
+                            content=chunk,
+                            username=username,
+                            avatar_url=avatar_url,
+                            embeds=embeds if index == 0 else [],
+                            files=files if index == 0 else [],
+                            allowed_mentions=discord.AllowedMentions.none(),
+                            suppress_embeds=True,
+                            wait=False,
+                        )
+                    counts["copied"] += 1
+                except discord.HTTPException:
+                    counts["failed"] += 1
+                    self.logger.warning("履歴メッセージの複製に失敗しました (source_message_id=%s)", message.id)
+        except discord.Forbidden:
+            self.logger.warning("コピー元チャンネルの履歴を読めません (channel_id=%s)", source.id)
+            counts["failed"] += 1
+        return counts
+
+    async def _run_clone(
+        self,
+        interaction: discord.Interaction,
+        pairs: list[tuple[discord.TextChannel, discord.TextChannel]],
+        limit: int,
+        unmatched_names: list[str] | None = None,
+    ) -> None:
+        if self._clone_running:
+            await interaction.response.send_message("すでに複製処理が実行中です。終わってから再実行してください。", ephemeral=True)
+            return
+        self._clone_running = True
+        try:
+            await interaction.response.defer(ephemeral=True)
+            report_lines: list[str] = []
+            total = {"copied": 0, "skipped": 0, "failed": 0}
+            for source, target in pairs:
+                await interaction.edit_original_response(
+                    content=f"複製中… {source.guild.name} #{source.name} → #{target.name}"
+                )
+                counts = await self._clone_one_channel(source, target, limit)
+                for key in total:
+                    total[key] += counts[key]
+                report_lines.append(
+                    f"• #{target.name}: {counts['copied']}件コピー / {counts['skipped']}件スキップ / {counts['failed']}件失敗"
+                )
+                self.logger.info(
+                    "履歴複製チャンネル完了 source=%s target=%s counts=%s",
+                    source.id, target.id, counts,
+                )
+            if unmatched_names:
+                report_lines.append("• 元に同名チャンネルがなくスキップ: " + "、".join(unmatched_names[:20]))
+            summary = (
+                f"✅ 複製完了: 合計 {total['copied']}件コピー / {total['skipped']}件スキップ / {total['failed']}件失敗\n"
+                + "\n".join(report_lines)
+                + "\n※ 投稿日時は現在の日時になります。リアクション・ピン留め・スレッドは複製されません。"
+            )
+            await interaction.edit_original_response(content=summary[:2000])
+        except Exception:
+            self.logger.exception("履歴複製に失敗しました")
+            try:
+                await interaction.edit_original_response(content="❌ 複製中にエラーが発生しました。logs/bot.log を確認してください。")
+            except discord.HTTPException:
+                pass
+        finally:
+            self._clone_running = False
+
 
     async def _authorize_channel_command(self, interaction: discord.Interaction) -> bool:
         """Only server administrators or members with Manage Server can change channels."""
@@ -2364,6 +2622,8 @@ class XVideoBot(discord.Client):
             if channel_display.get("heading") == "X投稿情報":
                 channel_display["heading"] = "Instagram投稿情報"
         content = format_post_metadata(display_metadata, job.url, max_chars=1850, settings=channel_display)
+        suppress_embeds = bool(channel_display.get("suppress_embeds", True))
+        source_ref = f"<{job.url}>" if suppress_embeds else job.url
         batch_count = (len(paths) + 9) // 10
         for batch_index, start in enumerate(range(0, len(paths), 10)):
             batch_paths = paths[start:start + 10]
@@ -2373,7 +2633,7 @@ class XVideoBot(discord.Client):
                 if batch_count > 1:
                     batch_content = f"🎞️ 分割動画（1/{len(paths)}パート）\n{content}"[:1900]
             else:
-                batch_content = f"🎞️ 分割動画の続き（メッセージ {batch_index + 1}/{batch_count}）\nソース: {job.url}"[:1900]
+                batch_content = f"🎞️ 分割動画の続き（メッセージ {batch_index + 1}/{batch_count}）\nソース: {source_ref}"[:1900]
             last_error = None
             for attempt in range(3):
                 try:
@@ -2386,7 +2646,7 @@ class XVideoBot(discord.Client):
                             content=batch_content,
                             files=files,
                             allowed_mentions=discord.AllowedMentions.none(),
-                            suppress_embeds=True,
+                            suppress_embeds=suppress_embeds,
                         )
                     finally:
                         for file_obj in files:

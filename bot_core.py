@@ -137,6 +137,7 @@ DEFAULT_DISPLAY_SETTINGS: dict[str, object] = {
     "show_account_name": True,
     "show_post_text": True,
     "show_original_link": True,
+    "suppress_embeds": True,
     "heading": "X投稿情報",
 }
 DISPLAY_BOOLEAN_KEYS = {
@@ -144,6 +145,7 @@ DISPLAY_BOOLEAN_KEYS = {
     "show_account_name",
     "show_post_text",
     "show_original_link",
+    "suppress_embeds",
 }
 DISPLAY_SETTING_KEYS = DISPLAY_BOOLEAN_KEYS | {"heading"}
 
@@ -364,7 +366,10 @@ def format_post_metadata(
     body_label = "**投稿内容:**"
     show_body = bool(profile.get("show_post_text", True))
     show_link = bool(profile.get("show_original_link", True))
-    footer = [f"ソース: {url}"] if show_link else []
+    # Wrapping the source URL in <...> stops Discord from unfurling a link
+    # embed for it even if the message-level suppress flag is ignored.
+    suppress = bool(profile.get("suppress_embeds", True))
+    footer = [f"ソース: <{url}>" if suppress else f"ソース: {url}"] if show_link else []
 
     # Compute a budget for body text after reserving every other selected field.
     if show_body:
@@ -828,8 +833,59 @@ def write_config_json(path: Path, config: dict[str, object]) -> None:
 
         with destination.open("r", encoding="utf-8") as stream:
             persisted = json.load(stream)
-        if persisted != serializable:
+        # Compare against the JSON round-trip of what was written, not the
+        # in-memory object: JSON object keys are always strings, while the
+        # runtime config uses int keys for channel-ID dictionaries
+        # (display_settings.channels, deduplicate_posts_by_channel). A direct
+        # comparison made every save fail verification once any per-channel
+        # setting existed.
+        if persisted != json.loads(encoded):
             raise OSError(f"config.json の保存後検証に失敗しました: {destination}")
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def sanitize_webhook_username(name: object) -> str:
+    """Return a username Discord accepts for webhook posts (1-80 chars).
+
+    Discord rejects webhook usernames containing "discord" or "clyde";
+    replace those words so cloning a member with such a name cannot fail
+    the whole copy. Empty or whitespace-only names fall back to "Clone".
+    """
+    cleaned = re.sub(r"\s+", " ", str(name or "")).strip()
+    cleaned = re.sub(r"discord", "d*scord", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"clyde", "c*yde", cleaned, flags=re.IGNORECASE)
+    if not cleaned:
+        cleaned = "Clone"
+    return cleaned[:80]
+
+
+def split_message_content(content: str, limit: int = 2000) -> list[str]:
+    """Split message text into chunks of at most ``limit`` characters.
+
+    Prefers breaking at the last newline (then space) before the limit so
+    copied messages stay readable. Empty input returns an empty list.
+    """
+    text = str(content or "")
+    if not text:
+        return []
+    if limit <= 0:
+        raise ValueError("limit は正の整数にしてください")
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = window.rfind("\n")
+        if cut < limit // 2:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+            chunks.append(rest[:cut])
+            rest = rest[cut:]
+        else:
+            chunks.append(rest[:cut])
+            rest = rest[cut + 1:]
+    if rest:
+        chunks.append(rest)
+    return chunks
