@@ -1841,14 +1841,19 @@ class XVideoBot(discord.Client):
         self._persist_config()
 
     async def _sync_application_commands(self) -> None:
-        """Sync globally and copy commands into joined guilds for immediate availability."""
+        """Sync commands globally only, and remove guild-scoped duplicates.
+
+        Earlier versions also copied the global commands into every joined
+        guild, which made each command appear twice in those guilds. Syncing
+        an empty guild-scoped set deletes the leftover guild registrations.
+        """
         if self._application_commands_synced:
             return
         try:
             global_commands = await self.tree.sync()
             self.logger.info("グローバルスラッシュコマンドを同期しました (%s件)", len(global_commands))
             for guild in self.guilds:
-                self.tree.copy_global_to(guild=guild)
+                self.tree.clear_commands(guild=guild)
                 await self.tree.sync(guild=guild)
             self._application_commands_synced = True
         except Exception:

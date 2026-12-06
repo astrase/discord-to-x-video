@@ -722,7 +722,20 @@ def write_config_json(path: Path, config: dict[str, object]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
 
-        os.replace(temporary_path, destination)
+        # On Windows, an antivirus scan or an editor briefly holding
+        # config.json can make os.replace raise PermissionError; retry a
+        # few times before giving up.
+        last_error: PermissionError | None = None
+        for _attempt in range(5):
+            try:
+                os.replace(temporary_path, destination)
+                last_error = None
+                break
+            except PermissionError as exc:
+                last_error = exc
+                time.sleep(0.2)
+        if last_error is not None:
+            raise last_error
         temporary_path = None
 
         with destination.open("r", encoding="utf-8") as stream:
