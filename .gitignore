@@ -1,0 +1,16 @@
+# Secrets and local credentials
+.env
+cookies.txt
+
+# Python / virtualenv
+__pycache__/
+*.pyc
+.venv/
+
+# Runtime state and logs
+state.sqlite3
+state.sqlite3-shm
+state.sqlite3-wal
+.bot.lock
+logs/
+temp/
